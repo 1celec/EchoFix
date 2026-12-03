@@ -26,7 +26,7 @@ EchoFix يسويها كلها بضغطة واحدة على زر يطلع جنب 
 
 ## التحميل
 
-الملف الجاهز: **[EchoFix.zip](EchoFix.zip)**
+**[EchoFix.zip — آخر إصدار](https://github.com/1celec/EchoFix/releases/latest/download/EchoFix.zip)**
 
 ---
 
