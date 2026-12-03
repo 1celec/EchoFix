@@ -1,0 +1,3 @@
+# Windows batch files must keep CRLF byte-for-byte, even when downloaded raw.
+*.cmd -text
+*.bat -text
