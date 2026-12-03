@@ -4,6 +4,7 @@ title EchoFix - install
 
 set "SRC=%~dp0dist"
 set "DEST=%APPDATA%\Vencord\dist"
+set "LOST=%TEMP%\echofix-lost-%RANDOM%.txt"
 
 echo.
 echo   EchoFix installer
@@ -15,6 +16,15 @@ if not exist "%SRC%\renderer.js" goto nodist
 rem ---- 2. is Vencord installed?
 if not exist "%DEST%\renderer.js" goto novencord
 
+rem ---- 3. would this build remove plugins the user already has?
+rem      Vencord keeps every plugin inside renderer.js, so a build compiled
+rem      without them deletes them from the client. Stop before touching
+rem      anything and let the user decide.
+if not exist "%~dp0scan-plugins.ps1" goto checkdiscord
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scan-plugins.ps1" -Old "%DEST%\renderer.js" -New "%SRC%\renderer.js" > "%LOST%" 2>nul
+if errorlevel 1 goto wouldlose
+
+:checkdiscord
 set "DISCORD="
 tasklist /fi "imagename eq Discord.exe" /nh 2>nul | find /i "Discord.exe" >nul && set "DISCORD=1"
 
@@ -30,7 +40,7 @@ echo   %SRC%
 xcopy "%SRC%" "%DEST%\" /e /i /h /y >nul
 if errorlevel 1 goto copyfailed
 
-rem ---- 3. verify the copy really landed
+rem ---- 4. verify the copy really landed
 set "S1="
 set "S2="
 set "S3="
@@ -47,7 +57,7 @@ if %S1% LSS 200000 goto copyfailed
 echo.
 echo   Files verified.
 
-rem ---- 4. the main process keeps the old build until Discord is really closed
+rem ---- 5. the main process keeps the old build until Discord is really closed
 if not defined DISCORD goto done
 
 echo.
@@ -89,6 +99,39 @@ echo     2. Vencord Settings - Plugins - EchoFix - enable it.
 echo.
 pause
 exit /b 0
+
+:wouldlose
+echo.
+echo   ---------------------------------------------------------------
+echo   STOPPED - nothing was changed.
+echo.
+echo   This build would remove these plugins you already have:
+echo.
+type "%LOST%"
+echo.
+echo   Vencord keeps every plugin inside one file (renderer.js), so a
+echo   build compiled without them deletes them from your client.
+echo.
+echo   What to do:
+echo     - press N to stop here (recommended)
+echo     - press Y to continue and remove the plugins listed above
+echo.
+echo   If you need those plugins, install a build that was made with
+echo   them included instead of this one.
+echo   ---------------------------------------------------------------
+echo.
+choice /c YN /n /m "  Continue and remove them? [Y/N] "
+if errorlevel 2 goto aborted
+del "%LOST%" >nul 2>&1
+goto checkdiscord
+
+:aborted
+del "%LOST%" >nul 2>&1
+echo.
+echo   Cancelled. Your plugins and your Vencord build are untouched.
+echo.
+pause
+exit /b 2
 
 :nodist
 echo.
