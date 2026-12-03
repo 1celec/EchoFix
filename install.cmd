@@ -15,13 +15,8 @@ if not exist "%SRC%\renderer.js" goto nodist
 rem ---- 2. is Vencord installed?
 if not exist "%DEST%\renderer.js" goto novencord
 
-rem ---- 3. is Discord running?
 set "DISCORD="
 tasklist /fi "imagename eq Discord.exe" /nh 2>nul | find /i "Discord.exe" >nul && set "DISCORD=1"
-if defined DISCORD (
-    echo.
-    echo   Note: Discord is running. It keeps the old build until you restart it.
-)
 
 set "BAK=%APPDATA%\Vencord\dist.bak-echofix-%RANDOM%"
 echo.
@@ -35,17 +30,62 @@ echo   %SRC%
 xcopy "%SRC%" "%DEST%\" /e /i /h /y >nul
 if errorlevel 1 goto copyfailed
 
-for %%A in ("%DEST%\renderer.js") do set "SZ=%%~zA"
-if not defined SZ goto copyfailed
-if %SZ% LSS 200000 goto copyfailed
+rem ---- 3. verify the copy really landed
+set "S1="
+set "S2="
+set "S3="
+set "S4="
+for %%A in ("%SRC%\renderer.js") do set "S1=%%~zA"
+for %%A in ("%DEST%\renderer.js") do set "S2=%%~zA"
+for %%A in ("%SRC%\vencordDesktopMain.js") do set "S3=%%~zA"
+for %%A in ("%DEST%\vencordDesktopMain.js") do set "S4=%%~zA"
+if not defined S1 goto copyfailed
+if not "%S1%"=="%S2%" goto copyfailed
+if not "%S3%"=="%S4%" goto copyfailed
+if %S1% LSS 200000 goto copyfailed
 
+echo.
+echo   Files verified.
+
+rem ---- 4. the main process keeps the old build until Discord is really closed
+if not defined DISCORD goto done
+
+echo.
+echo   ---------------------------------------------------------------
+echo   Discord is still running.
+echo.
+echo   Its main process holds the OLD build in memory. EchoFix will
+echo   NOT work until Discord is fully closed - closing the window is
+echo   not enough, it must be Quit from the tray icon.
+echo   ---------------------------------------------------------------
+echo.
+choice /c YN /n /m "  Close Discord now and restart it? [Y/N] "
+if errorlevel 2 goto notrestarted
+
+echo.
+echo   Closing Discord...
+taskkill /im Discord.exe /f >nul 2>&1
+timeout /t 3 /nobreak >nul
+
+if not exist "%LOCALAPPDATA%\Discord\Update.exe" goto manualstart
+start "" "%LOCALAPPDATA%\Discord\Update.exe" --processStart Discord.exe
+echo   Discord restarted.
+goto done
+
+:manualstart
+echo   Discord was closed. Open it again from the Start menu.
+
+:notrestarted
+echo.
+echo   Remember: quit Discord from the tray icon before using EchoFix.
+
+:done
 echo.
 echo   Installed successfully.
 echo.
 echo   Next:
-echo     1. Quit Discord completely - right click the tray icon, then Quit.
-echo     2. Open Discord again.
-echo     3. Vencord Settings - Plugins - EchoFix - enable it.
+echo     1. Make sure Discord was fully quit and opened again.
+echo     2. Vencord Settings - Plugins - EchoFix - enable it.
 echo.
 pause
 exit /b 0
@@ -74,7 +114,7 @@ exit /b 1
 
 :copyfailed
 echo.
-echo   ERROR: copying failed.
+echo   ERROR: copying failed or the files did not land correctly.
 echo.
 echo   Close Discord completely (tray icon - Quit) and run this again.
 echo   If it still fails, make sure this folder is writable:
