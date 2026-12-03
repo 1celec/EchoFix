@@ -118,10 +118,24 @@ function startFix() {
             fixedState = null;
             paint();
 
-            // nothing was muted - say why, precisely
-            if (!devices.length) {
+            // nothing was muted - say why, precisely, and point at the endpoint
+            // that is actually carrying Discord audio when there is one
+            const elsewhere: any[] = res?.elsewhere ?? [];
+            if (elsewhere.length) {
                 showToast({
-                    text: "EchoFix: ما لقيت الجهاز المختار بين أجهزة الإخراج — أعد اختياره من القائمة.",
+                    text: "EchoFix: دسكورد يشتغل على «" + elsewhere[0].name + "» مو على «"
+                        + currentCfg().sonarPattern + "». بدّله من إعدادات البلقن.",
+                    variant: "critical"
+                });
+                return;
+            }
+
+            if (!devices.length) {
+                const available: string[] = res?.available ?? [];
+                showToast({
+                    text: available.length
+                        ? "EchoFix: ما لقيت الجهاز المختار. الموجود: " + available.join(" · ")
+                        : "EchoFix: ما فيه أي جهاز إخراج متاح — تأكد إن السماعة موصولة.",
                     variant: "critical"
                 });
                 return;

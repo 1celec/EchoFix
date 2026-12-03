@@ -1,6 +1,7 @@
 /*
- * Settings and the device picker. The picker lists every playback endpoint and
- * tags the ones that currently carry Discord audio.
+ * Settings and the device picker. The picker lists every playback endpoint,
+ * tags the ones that currently carry Discord audio, and reports what actually
+ * happened after a mute so a mismatch is never a dead end.
  */
 
 import { definePluginSettings } from "@api/Settings";
@@ -34,14 +35,31 @@ const C = {
     warn: "var(--status-danger, #f23f43)"
 };
 
+const DISCORD_PROC = /discord|vesktop|legcord/i;
+
 interface Device {
+    id?: string;
     name: string;
     isDefault?: boolean;
     apps?: { proc: string; pid: number; muted: boolean }[];
 }
 
+interface FixResult {
+    changed?: number;
+    targets?: number;
+    devices?: { name: string; found: number; changed: number; procs?: string[] }[];
+    elsewhere?: { id: string; name: string; pids: number[] }[];
+    available?: string[];
+}
+
+interface Status {
+    ok: boolean;
+    text: string;
+    adopt?: { id: string; name: string };
+}
+
 function hasDiscord(device: Device): boolean {
-    return (device.apps ?? []).some(a => /^Discord/i.test(a.proc));
+    return (device.apps ?? []).some(a => DISCORD_PROC.test(a.proc));
 }
 
 function isSonar(device: Device): boolean {
@@ -55,18 +73,64 @@ function tagFor(device: Device): string {
     return tags.length ? "   — " + tags.join(" · ") : "";
 }
 
+/** Turns a bridge reply into one sentence the user can act on. */
+function describe(res: FixResult, picked: string): Status {
+    const devices = res.devices ?? [];
+    const changed = res.changed ?? 0;
+
+    if (changed > 0) {
+        const on = devices.filter(d => (d.changed || 0) > 0).map(d => d.name).join(" · ");
+        return { ok: true, text: "✔ انكتم صوت دسكورد على «" + (on || picked) + "»." };
+    }
+
+    const elsewhere = res.elsewhere ?? [];
+    if (elsewhere.length) {
+        const first = elsewhere[0];
+        return {
+            ok: false,
+            text: "دسكورد ما يطلّع صوت على «" + picked + "» الآن. صوته رايح على «" + first.name + "».",
+            adopt: { id: first.id, name: first.name }
+        };
+    }
+
+    if (devices.length && devices.every(d => (d.found || 0) === 0)) {
+        const procs: string[] = [];
+        for (const d of devices) for (const p of d.procs ?? []) if (procs.indexOf(p) === -1) procs.push(p);
+        return {
+            ok: false,
+            text: procs.length
+                ? "«" + devices[0].name + "» عليه صوت هالبرامج: " + procs.join(" · ") + " — دسكورد مو منهم."
+                : "«" + devices[0].name + "» ما عليه أي صوت الآن. شغّل صوت في دسكورد وجرّب."
+        };
+    }
+
+    const available = res.available ?? [];
+    if (available.length) {
+        return {
+            ok: false,
+            text: "ما لقيت جهاز يطابق اختيارك. الأجهزة الموجودة: " + available.join(" · ")
+        };
+    }
+
+    return { ok: false, text: "ما فيه أي جهاز إخراج متاح. تأكد إن السماعة موصولة." };
+}
+
 function DevicePicker() {
     const [devices, setDevices] = React.useState<Device[]>([]);
     const [loading, setLoading] = React.useState(true);
     const [error, setError] = React.useState<string | null>(null);
     const [value, setValue] = React.useState<string>(settings.store.deviceName ?? "");
-    const [applying, setApplying] = React.useState(false);
+    const [busy, setBusy] = React.useState(false);
+    const [status, setStatus] = React.useState<Status | null>(null);
+    const [note, setNote] = React.useState<string | null>(null);
+    const [ver, setVer] = React.useState<string>("");
 
     const load = React.useCallback(async () => {
         setLoading(true);
         setError(null);
         try {
             const res = await native().scan();
+            setVer(res?.ver ? String(res.ver) : "");
             const list: Device[] = (res?.devices ?? []).filter((d: Device) => !!d.name);
             list.sort((a, b) => {
                 const s = Number(hasDiscord(b)) - Number(hasDiscord(a));
@@ -74,6 +138,27 @@ function DevicePicker() {
                 return Number(isSonar(b)) - Number(isSonar(a));
             });
             setDevices(list);
+
+            // the saved choice can point at a device this computer does not have
+            // (another machine, or a driver that was reinstalled). When it does,
+            // fall back to the endpoint that is actually carrying Discord audio.
+            const savedId = settings.store.deviceId;
+            const savedName = settings.store.deviceName;
+            const found = list.some(d => (savedId && d.id === savedId) || d.name === savedName);
+
+            if (!found) {
+                const candidate = list.find(hasDiscord);
+                if (candidate) {
+                    settings.store.deviceName = candidate.name;
+                    settings.store.deviceId = candidate.id ?? "";
+                    setValue(candidate.name);
+                    setNote("اخترنا «" + candidate.name + "» تلقائياً — عليه صوت دسكورد الآن.");
+                } else {
+                    setValue(savedName ?? "");
+                }
+            } else {
+                setValue(savedName ?? "");
+            }
         } catch (e: any) {
             setError(e?.message ?? String(e));
         } finally {
@@ -85,38 +170,55 @@ function DevicePicker() {
         void load();
     }, []);
 
-    const selected = devices.find(d => d.name === value);
-    const known = devices.some(d => d.name === value);
+    const selected = devices.find(d => (settings.store.deviceId && d.id === settings.store.deviceId) || d.name === value);
+    const known = !!selected;
     const options: Device[] = known || !value ? devices : [...devices, { name: value }];
 
     const onPick = (name: string) => {
+        const device = devices.find(d => d.name === name);
         setValue(name);
         settings.store.deviceName = name;
+        settings.store.deviceId = device?.id ?? "";
+        setStatus(null);
+        setNote(null);
     };
 
-    const apply = async () => {
-        setApplying(true);
-        try {
-            await native().fix({
-                sonarPattern: settings.store.deviceName,
-                muteSonar: true,
-                mutePhysical: settings.store.mutePhysical
-            });
-        } catch { }
-        setApplying(false);
-        void load();
-    };
+    const run = async (mute: boolean, override?: { id: string; name: string }) => {
+        const name = override?.name ?? settings.store.deviceName;
+        const id = override?.id ?? settings.store.deviceId;
 
-    const release = async () => {
-        setApplying(true);
+        if (override) {
+            settings.store.deviceName = override.name;
+            settings.store.deviceId = override.id;
+            setValue(override.name);
+            setNote(null);
+        }
+
+        setBusy(true);
+        setStatus(null);
         try {
-            await native().undo({
-                sonarPattern: settings.store.deviceName,
+            const cfg = {
+                deviceId: id ?? "",
+                sonarPattern: name,
                 muteSonar: true,
                 mutePhysical: settings.store.mutePhysical
-            });
-        } catch { }
-        setApplying(false);
+            };
+            const res: FixResult = mute ? await native().fix(cfg) : await native().undo(cfg);
+
+            if (!mute) {
+                setStatus({
+                    ok: (res.changed ?? 0) > 0,
+                    text: (res.changed ?? 0) > 0
+                        ? "✔ رجع صوت دسكورد على «" + name + "»."
+                        : "ما كان فيه كتم أصلاً على «" + name + "»."
+                });
+            } else {
+                setStatus(describe(res, name));
+            }
+        } catch (e: any) {
+            setStatus({ ok: false, text: "تعذّر التنفيذ: " + (e?.message ?? String(e)) });
+        }
+        setBusy(false);
         void load();
     };
 
@@ -125,6 +227,32 @@ function DevicePicker() {
             ? { text: "✔ هذا الجهاز عليه صوت دسكورد الآن — الكتم عليه يقطع الصدى.", color: C.ok }
             : { text: "هذا الجهاز ما عليه صوت دسكورد حالياً. شغّل صوت في دسكورد ثم اضغط تحديث.", color: C.muted })
         : { text: "ما فيه جهاز محدد.", color: C.warn };
+
+    const btn = (label: string, onClick: () => void, disabled: boolean, primary: boolean) =>
+        React.createElement(
+            "button",
+            {
+                type: "button",
+                onClick,
+                disabled,
+                style: {
+                    padding: "9px 12px",
+                    borderRadius: "4px",
+                    border: primary ? "none" : "1px solid " + C.border,
+                    background: primary ? C.brand : C.bg,
+                    color: primary ? "#fff" : C.text,
+                    fontSize: "13px",
+                    fontWeight: primary ? 600 : 400,
+                    cursor: disabled ? "default" : "pointer",
+                    opacity: disabled ? 0.5 : 1,
+                    whiteSpace: "nowrap"
+                }
+            },
+            label
+        );
+
+    const line = (text: string, color: string, key?: string) =>
+        React.createElement("div", { key, style: { fontSize: "12px", color, lineHeight: "1.6" } }, text);
 
     return React.createElement(
         "div",
@@ -140,7 +268,7 @@ function DevicePicker() {
 
         React.createElement(
             "div",
-            { style: { display: "flex", gap: "8px", alignItems: "center" } },
+            { style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" } },
 
             React.createElement(
                 "select",
@@ -149,7 +277,7 @@ function DevicePicker() {
                     disabled: loading,
                     onChange: (e: any) => onPick(e.target.value),
                     style: {
-                        flex: 1,
+                        flex: "1 1 260px",
                         minWidth: 0,
                         padding: "9px 10px",
                         borderRadius: "4px",
@@ -164,81 +292,35 @@ function DevicePicker() {
                     ? React.createElement("option", { value: "" }, "جاري قراءة الأجهزة...")
                     : options.map(d => React.createElement(
                         "option",
-                        { key: d.name, value: d.name },
+                        { key: d.id ?? d.name, value: d.name },
                         d.name + tagFor(d)
                     ))
             ),
 
-            React.createElement(
-                "button",
-                {
-                    type: "button",
-                    onClick: () => void load(),
-                    disabled: loading,
-                    style: {
-                        padding: "9px 12px",
-                        borderRadius: "4px",
-                        border: "1px solid " + C.border,
-                        background: C.bg,
-                        color: C.text,
-                        fontSize: "13px",
-                        cursor: loading ? "default" : "pointer"
-                    }
-                },
-                loading ? "..." : "تحديث"
-            ),
+            btn(loading ? "..." : "تحديث", () => void load(), loading, false),
+            btn(busy ? "..." : "كتم", () => void run(true), busy || !value, true),
+            btn("إلغاء الكتم", () => void run(false), busy || !value, false)
+        ),
 
-            React.createElement(
-                "button",
-                {
-                    type: "button",
-                    onClick: () => void apply(),
-                    disabled: applying || !value,
-                    style: {
-                        padding: "9px 12px",
-                        borderRadius: "4px",
-                        border: "none",
-                        background: C.brand,
-                        color: "#fff",
-                        fontSize: "13px",
-                        fontWeight: 600,
-                        cursor: applying ? "default" : "pointer"
-                    }
-                },
-                applying ? "..." : "كتم"
-            ),
+        error ? line("تعذّر قراءة الأجهزة: " + error, C.warn) : line(hint.text, hint.color),
 
-            React.createElement(
-                "button",
-                {
-                    type: "button",
-                    onClick: () => void release(),
-                    disabled: applying || !value,
-                    style: {
-                        padding: "9px 12px",
-                        borderRadius: "4px",
-                        border: "1px solid " + C.border,
-                        background: C.bg,
-                        color: C.text,
-                        fontSize: "13px",
-                        cursor: applying ? "default" : "pointer"
-                    }
-                },
-                "إلغاء الكتم"
+        note ? line(note, C.muted) : null,
+
+        status
+            ? line(status.text, status.ok ? C.ok : C.warn)
+            : null,
+
+        status?.adopt
+            ? btn(
+                "استخدم «" + status.adopt.name + "» واكتمه",
+                () => void run(true, status.adopt!),
+                busy,
+                true
             )
-        ),
+            : null,
 
-        React.createElement(
-            "div",
-            { style: { fontSize: "12px", color: hint.color } },
-            error ? "تعذّر قراءة الأجهزة: " + error : hint.text
-        ),
-
-        React.createElement(
-            "div",
-            { style: { fontSize: "12px", color: C.muted, lineHeight: "1.6" } },
-            "الأجهزة اللي عليها صوت دسكورد تطلع فوق القائمة. جهازك الفعلي معلَّم بـ «سماعتك الحالية»."
-        )
+        line("الأجهزة اللي عليها صوت دسكورد تطلع فوق القائمة. جهازك الفعلي معلَّم بـ «سماعتك الحالية».", C.muted),
+        ver ? line("EchoFix v" + ver, C.muted) : null
     );
 }
 
@@ -251,6 +333,12 @@ export const settings = definePluginSettings({
         type: OptionType.STRING,
         description: "الجهاز المختار (يُدار من القائمة فوق)",
         default: "SteelSeries Sonar - Microphone",
+        hidden: true
+    },
+    deviceId: {
+        type: OptionType.STRING,
+        description: "معرّف الجهاز المختار (يُدار من القائمة فوق)",
+        default: "",
         hidden: true
     },
     muteSonar: {
@@ -277,6 +365,7 @@ export const settings = definePluginSettings({
 
 export function currentCfg() {
     return {
+        deviceId: settings.store.deviceId,
         sonarPattern: settings.store.deviceName,
         muteSonar: settings.store.muteSonar,
         mutePhysical: settings.store.mutePhysical

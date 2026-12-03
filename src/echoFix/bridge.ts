@@ -383,6 +383,7 @@ namespace EchoFix
 # The Core Audio wrapper is prepended to this file at build time.
 
 $script:CoreLoaded = $false
+$script:Version = '1.6'
 $script:DllPath = Join-Path $PSScriptRoot 'EchoFixCore.dll'
 try {
     # first run compiles the C# once and caches it as a dll, so later sessions
@@ -407,16 +408,70 @@ try {
 
 function New-Cfg($raw) {
     $cfg = @{
+        deviceId     = ''
         sonarPattern = 'Sonar - Microphone'
         muteSonar    = $true
         mutePhysical = $false
     }
     if ($raw) {
+        if ($null -ne $raw.deviceId) { $cfg.deviceId = "$($raw.deviceId)".Trim() }
         if ($null -ne $raw.sonarPattern -and "$($raw.sonarPattern)".Trim() -ne '') { $cfg.sonarPattern = "$($raw.sonarPattern)".Trim() }
         if ($null -ne $raw.muteSonar) { $cfg.muteSonar = [bool]$raw.muteSonar }
         if ($null -ne $raw.mutePhysical) { $cfg.mutePhysical = [bool]$raw.mutePhysical }
     }
     return $cfg
+}
+
+# Windows decorates endpoint names differently from one machine to the next
+# ("SteelSeries Sonar - Microphone" vs "1- Sonar - Microphone (SteelSeries
+# Sonar Virtual Audio Device)"), so a saved choice is compared on a normalised
+# form instead of a literal string.
+function Normalize-Name([string]$s) {
+    if (-not $s) { return '' }
+    $t = $s.ToLowerInvariant()
+    $t = $t -replace '^\\s*\\d+\\s*[-\\u2013.)]\\s*', ''
+    $t = $t -replace '[^a-z0-9]+', ' '
+    return ($t -replace '\\s+', ' ').Trim()
+}
+
+function Get-NameTokens([string]$s) {
+    $n = Normalize-Name $s
+    $out = New-Object 'System.Collections.Generic.List[string]'
+    if (-not $n) { return , $out }
+    $stop = @('the', 'and', 'for', 'with', 'device', 'devices', 'audio', 'output',
+        'input', 'render', 'default', 'communications', 'virtual', 'driver', 'primary')
+    foreach ($t in $n.Split(' ')) {
+        if ($t.Length -lt 2) { continue }
+        if ($stop -contains $t) { continue }
+        if (-not $out.Contains($t)) { $out.Add($t) }
+    }
+    return , $out
+}
+
+function Test-NameMatch([string]$actual, [string]$wanted) {
+    if (-not $actual -or -not $wanted) { return $false }
+    if ($actual -eq $wanted) { return $true }
+
+    $a = Normalize-Name $actual
+    $w = Normalize-Name $wanted
+    if (-not $a -or -not $w) { return $false }
+    if ($a -eq $w) { return $true }
+
+    $at = Get-NameTokens $actual
+    $wt = Get-NameTokens $wanted
+    if ($at.Count -eq 0 -or $wt.Count -eq 0) { return $false }
+
+    # every meaningful word of the saved name appears on the endpoint
+    $miss = 0
+    foreach ($t in $wt) { if (-not $at.Contains($t)) { $miss++ } }
+    if ($miss -eq 0) { return $true }
+
+    # otherwise tolerate one extra qualifier that only one side carries, as
+    # long as most of the words still line up and there are at least two of them
+    $hit = 0
+    foreach ($t in $wt) { if ($at.Contains($t)) { $hit++ } }
+    $long = [math]::Max($at.Count, $wt.Count)
+    return ($hit -ge 2 -and ($hit / $long) -ge 0.6)
 }
 
 function Get-DiscordPids([string]$deviceId) {
@@ -444,11 +499,25 @@ function Get-Targets($cfg) {
     $out = New-Object 'System.Collections.Generic.List[object]'
     $seen = @{}
 
-    if ($cfg.muteSonar -and $cfg.sonarPattern) {
-        foreach ($e in $eps) {
-            if ($e.Name -like "*$($cfg.sonarPattern)*" -and -not $seen.ContainsKey($e.Id)) {
-                $seen[$e.Id] = $true
-                $out.Add(@{ Id = $e.Id; Name = $e.Name; IsDefault = $e.IsDefault })
+    if ($cfg.muteSonar) {
+        # the endpoint id survives a rename but not a driver reinstall, so it is
+        # tried first and the name is only the fallback
+        $picked = $null
+        if ($cfg.deviceId) {
+            foreach ($e in $eps) {
+                if ($e.Id -eq $cfg.deviceId) { $picked = $e; break }
+            }
+        }
+        if ($picked) {
+            $seen[$picked.Id] = $true
+            $out.Add(@{ Id = $picked.Id; Name = $picked.Name; IsDefault = $picked.IsDefault })
+        } elseif ($cfg.sonarPattern) {
+            foreach ($e in $eps) {
+                if ($seen.ContainsKey($e.Id)) { continue }
+                if (Test-NameMatch $e.Name $cfg.sonarPattern) {
+                    $seen[$e.Id] = $true
+                    $out.Add(@{ Id = $e.Id; Name = $e.Name; IsDefault = $e.IsDefault })
+                }
             }
         }
     }
@@ -460,7 +529,21 @@ function Get-Targets($cfg) {
             }
         }
     }
-    return $out
+    return , $out
+}
+
+# endpoints that were not targeted but do carry Discord audio right now - this
+# is what turns a dead end into a one-click answer for the user
+function Get-DiscordElsewhere($skip) {
+    $out = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($e in [EchoFix.Audio]::GetRenderEndpoints()) {
+        if ($skip.ContainsKey($e.Id)) { continue }
+        $pids = Get-DiscordPids $e.Id
+        if ($pids.Count -gt 0) {
+            $out.Add(@{ id = $e.Id; name = $e.Name; pids = @($pids) })
+        }
+    }
+    return , $out
 }
 
 # Enumerating every endpoint costs a few dozen milliseconds, so the resolved
@@ -470,7 +553,7 @@ $script:TargetCacheKey = ''
 $script:TargetCacheVal = $null
 
 function Get-TargetsCached($cfg) {
-    $key = "$($cfg.muteSonar)|$($cfg.mutePhysical)|$($cfg.sonarPattern)"
+    $key = "$($cfg.muteSonar)|$($cfg.mutePhysical)|$($cfg.deviceId)|$($cfg.sonarPattern)"
     if ($script:TargetCacheKey -eq $key -and ((Get-Date) - $script:TargetCacheAt).TotalSeconds -lt 8) {
         return $script:TargetCacheVal
     }
@@ -508,29 +591,38 @@ function Do-Status($cfg) {
 }
 
 function Do-Fix($cfg) {
+    $targets = @(Get-TargetsCached $cfg)
     $out = New-Object 'System.Collections.Generic.List[object]'
+    $ids = @{}
     $changed = 0
-    foreach ($t in (Get-TargetsCached $cfg)) {
+    foreach ($t in $targets) {
+        $ids[$t.Id] = $true
         $pids = Get-DiscordPids $t.Id
         $c = 0
         if ($pids.Count -gt 0) { $c = [EchoFix.Audio]::SetMute($t.Id, $pids, $true) }
         $changed += $c
         $out.Add(@{ name = $t.Name; found = $pids.Count; changed = $c; procs = @(Get-DeviceProcs $t.Id) })
     }
-    return @{ changed = $changed; targets = @($out.Count); devices = $out }
+    $res = @{ changed = $changed; targets = $out.Count; devices = $out }
+    if ($changed -eq 0) {
+        $res.elsewhere = @(Get-DiscordElsewhere $ids)
+        $res.available = @([EchoFix.Audio]::GetRenderEndpoints() | ForEach-Object { $_.Name })
+    }
+    return $res
 }
 
 function Do-Undo($cfg) {
+    $targets = @(Get-TargetsCached $cfg)
     $out = New-Object 'System.Collections.Generic.List[object]'
     $changed = 0
-    foreach ($t in (Get-TargetsCached $cfg)) {
+    foreach ($t in $targets) {
         $pids = Get-DiscordPids $t.Id
         $c = 0
         if ($pids.Count -gt 0) { $c = [EchoFix.Audio]::SetMute($t.Id, $pids, $false) }
         $changed += $c
         $out.Add(@{ name = $t.Name; found = $pids.Count; changed = $c; procs = @(Get-DeviceProcs $t.Id) })
     }
-    return @{ changed = $changed; targets = @($out.Count); devices = $out }
+    return @{ changed = $changed; targets = $out.Count; devices = $out }
 }
 
 function Do-Scan() {
@@ -540,7 +632,7 @@ function Do-Scan() {
         foreach ($s in [EchoFix.Audio]::GetSessions($e.Id)) {
             $apps.Add(@{ proc = $s.Process; pid = $s.Pid; muted = [bool]$s.Muted })
         }
-        $out.Add(@{ name = $e.Name; isDefault = [bool]$e.IsDefault; apps = $apps })
+        $out.Add(@{ id = $e.Id; name = $e.Name; isDefault = [bool]$e.IsDefault; apps = $apps })
     }
     return , $out
 }
@@ -572,11 +664,11 @@ while ($true) {
         $id = [int]$req.id
         $cfg = New-Cfg $req.cfg
         switch ("$($req.cmd)") {
-            'ping' { Reply $id $true @{ pong = $true; pid = $PID } $null }
+            'ping' { Reply $id $true @{ pong = $true; pid = $PID; ver = $script:Version } $null }
             'status' { Reply $id $true (Do-Status $cfg) $null }
             'fix' { Reply $id $true (Do-Fix $cfg) $null }
             'undo' { Reply $id $true (Do-Undo $cfg) $null }
-            'scan' { Reply $id $true @{ devices = (Do-Scan) } $null }
+            'scan' { Reply $id $true @{ ver = $script:Version; devices = (Do-Scan) } $null }
             default { Reply $id $false $null "unknown cmd: $($req.cmd)" }
         }
     } catch {
