@@ -11,7 +11,24 @@ import { ApplicationStreamingStore, showToast, UserStore } from "@webpack/common
 
 import { currentCfg, settings } from "./settings";
 
-const Native = VencordNative.pluginHelpers.EchoFix as PluginNative<typeof import("./native")>;
+type EchoNative = PluginNative<typeof import("./native")>;
+
+/**
+ * Resolved on use, never at module load: the helper map is built by the preload
+ * script, so a module-level read can capture undefined and stay broken forever.
+ */
+function native(): EchoNative {
+    const g: any = typeof VencordNative === "undefined" ? null : (VencordNative as any);
+    const helpers: any = g?.pluginHelpers;
+    const api = helpers?.EchoFix ?? helpers?.echoFix;
+
+    if (!api) {
+        const known = helpers ? Object.keys(helpers).join(", ") : "none";
+        throw new Error("جسر EchoFix غير متاح (المتاح: " + known + "). سكّر ديسكورد من أيقونة التراي ثم افتحه من جديد.");
+    }
+
+    return api;
+}
 
 const ICON_ATTRS = 'width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"';
 
@@ -57,7 +74,7 @@ function paint() {
 
 async function refresh() {
     try {
-        const res = await Native.status(currentCfg());
+        const res = await native().status(currentCfg());
         fixedState = res?.fixed ?? null;
     } catch {
         fixedState = null;
@@ -78,7 +95,17 @@ function startFix() {
     autoFailures = 0;
     paint();
 
-    void Native.fix(currentCfg())
+    let api: EchoNative;
+    try {
+        api = native();
+    } catch (e: any) {
+        fixedState = null;
+        paint();
+        showToast({ text: "EchoFix: " + (e?.message ?? e), variant: "critical" });
+        return;
+    }
+
+    void api.fix(currentCfg())
         .then((res: any) => {
             const found = (res?.devices ?? []).reduce((a: number, d: any) => a + (d.found || 0), 0);
             if (found === 0) {
@@ -105,7 +132,17 @@ function startUndo() {
     pauseUntil = Date.now() + 60_000;
     paint();
 
-    void Native.undo(currentCfg())
+    let api: EchoNative;
+    try {
+        api = native();
+    } catch (e: any) {
+        fixedState = null;
+        paint();
+        showToast({ text: "EchoFix: " + (e?.message ?? e), variant: "critical" });
+        return;
+    }
+
+    void api.undo(currentCfg())
         .then(() => showToast({ text: "EchoFix: رجع صوت دسكورد.", variant: "success" }))
         .catch((e: any) => showToast({ text: "EchoFix: فشل — " + (e?.message ?? e), variant: "critical" }));
 }
@@ -425,7 +462,7 @@ export default definePlugin({
             if (Date.now() < nextAutoAt) return;
 
             try {
-                const res = await Native.status(currentCfg());
+                const res = await native().status(currentCfg());
                 const fixed = res?.fixed ?? null;
 
                 if (fixed !== fixedState) {
@@ -434,7 +471,7 @@ export default definePlugin({
                 }
 
                 if (fixed === false) {
-                    const r: any = await Native.fix(currentCfg());
+                    const r: any = await native().fix(currentCfg());
                     const changed = r?.changed ?? 0;
                     if (changed > 0) {
                         fixedState = true;
@@ -472,6 +509,6 @@ export default definePlugin({
         watcher = null;
 
         unmount();
-        try { Native.dispose(); } catch { }
+        try { native().dispose(); } catch { }
     }
 });

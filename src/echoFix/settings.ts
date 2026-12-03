@@ -7,7 +7,21 @@ import { definePluginSettings } from "@api/Settings";
 import { OptionType, PluginNative } from "@utils/types";
 import { React } from "@webpack/common";
 
-const Native = VencordNative.pluginHelpers.EchoFix as PluginNative<typeof import("./native")>;
+type EchoNative = PluginNative<typeof import("./native")>;
+
+/** Resolved on use — see the note in index.ts. */
+function native(): EchoNative {
+    const g: any = typeof VencordNative === "undefined" ? null : (VencordNative as any);
+    const helpers: any = g?.pluginHelpers;
+    const api = helpers?.EchoFix ?? helpers?.echoFix;
+
+    if (!api) {
+        const known = helpers ? Object.keys(helpers).join(", ") : "none";
+        throw new Error("جسر EchoFix غير متاح (المتاح: " + known + "). سكّر ديسكورد من أيقونة التراي ثم افتحه من جديد.");
+    }
+
+    return api;
+}
 
 const C = {
     text: "var(--text-normal, #dbdee1)",
@@ -52,7 +66,7 @@ function DevicePicker() {
         setLoading(true);
         setError(null);
         try {
-            const res = await Native.scan();
+            const res = await native().scan();
             const list: Device[] = (res?.devices ?? []).filter((d: Device) => !!d.name);
             list.sort((a, b) => {
                 const s = Number(hasDiscord(b)) - Number(hasDiscord(a));
@@ -83,7 +97,7 @@ function DevicePicker() {
     const apply = async () => {
         setApplying(true);
         try {
-            await Native.fix({
+            await native().fix({
                 sonarPattern: settings.store.deviceName,
                 muteSonar: true,
                 mutePhysical: settings.store.mutePhysical
@@ -96,7 +110,7 @@ function DevicePicker() {
     const release = async () => {
         setApplying(true);
         try {
-            await Native.undo({
+            await native().undo({
                 sonarPattern: settings.store.deviceName,
                 muteSonar: true,
                 mutePhysical: settings.store.mutePhysical
