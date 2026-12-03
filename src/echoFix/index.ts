@@ -107,14 +107,34 @@ function startFix() {
 
     void api.fix(currentCfg())
         .then((res: any) => {
-            const found = (res?.devices ?? []).reduce((a: number, d: any) => a + (d.found || 0), 0);
-            if (found === 0) {
-                fixedState = null;
-                paint();
-                showToast({ text: "EchoFix: دسكورد ما يطلع صوت على الجهاز المختار حالياً — ما فيه شي يُكتم.", variant: "primary" });
-            } else {
+            const devices: any[] = res?.devices ?? [];
+            const found = devices.reduce((a: number, d: any) => a + (d.found || 0), 0);
+
+            if (found > 0) {
                 showToast({ text: "EchoFix: الصدى انقطع ✔", variant: "success" });
+                return;
             }
+
+            fixedState = null;
+            paint();
+
+            // nothing was muted - say why, precisely
+            if (!devices.length) {
+                showToast({
+                    text: "EchoFix: ما لقيت الجهاز المختار بين أجهزة الإخراج — أعد اختياره من القائمة.",
+                    variant: "critical"
+                });
+                return;
+            }
+
+            const procs: string[] = [];
+            for (const d of devices) for (const p of d.procs ?? []) if (!procs.includes(p)) procs.push(p);
+
+            showToast({
+                text: "EchoFix: على «" + devices[0].name + "» الأصوات الموجودة: "
+                    + (procs.length ? procs.join(" · ") : "ما فيه أي برنامج يطلّع صوت"),
+                variant: "critical"
+            });
         })
         .catch((e: any) => {
             fixedState = null;

@@ -422,9 +422,21 @@ function New-Cfg($raw) {
 function Get-DiscordPids([string]$deviceId) {
     $pids = New-Object 'System.Collections.Generic.List[uint32]'
     foreach ($s in [EchoFix.Audio]::GetSessions($deviceId)) {
-        if ($s.Process -like 'Discord*' -and -not $pids.Contains($s.Pid)) { $pids.Add($s.Pid) }
+        if ($s.Process -match '(?i)discord|vesktop|legcord' -and -not $pids.Contains($s.Pid)) { $pids.Add($s.Pid) }
     }
     return , $pids
+}
+
+# every process that currently renders audio on this endpoint - used to explain
+# a "nothing to mute" result instead of leaving the user guessing
+function Get-DeviceProcs([string]$deviceId) {
+    $names = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($s in [EchoFix.Audio]::GetSessions($deviceId)) {
+        $p = '?'
+        if ($s.Process) { $p = "$($s.Process)" }
+        if (-not $names.Contains($p)) { $names.Add($p) }
+    }
+    return , $names
 }
 
 function Get-Targets($cfg) {
@@ -477,7 +489,7 @@ function Do-Status($cfg) {
     foreach ($t in $targets) {
         $sessions = New-Object 'System.Collections.Generic.List[object]'
         foreach ($s in [EchoFix.Audio]::GetSessions($t.Id)) {
-            if ($s.Process -notlike 'Discord*') { continue }
+            if ($s.Process -notmatch '(?i)discord|vesktop|legcord') { continue }
             $total++
             if ($s.Muted) { $muted++ }
             $sessions.Add(@{ pid = $s.Pid; muted = [bool]$s.Muted })
@@ -503,9 +515,9 @@ function Do-Fix($cfg) {
         $c = 0
         if ($pids.Count -gt 0) { $c = [EchoFix.Audio]::SetMute($t.Id, $pids, $true) }
         $changed += $c
-        $out.Add(@{ name = $t.Name; found = $pids.Count; changed = $c })
+        $out.Add(@{ name = $t.Name; found = $pids.Count; changed = $c; procs = @(Get-DeviceProcs $t.Id) })
     }
-    return @{ changed = $changed; devices = $out }
+    return @{ changed = $changed; targets = @($out.Count); devices = $out }
 }
 
 function Do-Undo($cfg) {
@@ -516,9 +528,9 @@ function Do-Undo($cfg) {
         $c = 0
         if ($pids.Count -gt 0) { $c = [EchoFix.Audio]::SetMute($t.Id, $pids, $false) }
         $changed += $c
-        $out.Add(@{ name = $t.Name; found = $pids.Count; changed = $c })
+        $out.Add(@{ name = $t.Name; found = $pids.Count; changed = $c; procs = @(Get-DeviceProcs $t.Id) })
     }
-    return @{ changed = $changed; devices = $out }
+    return @{ changed = $changed; targets = @($out.Count); devices = $out }
 }
 
 function Do-Scan() {
